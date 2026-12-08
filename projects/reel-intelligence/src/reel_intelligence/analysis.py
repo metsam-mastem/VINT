@@ -278,10 +278,12 @@ def build_analysis_bundle(
             content_hash=(item.get("content_hash") if isinstance(item, dict) else None),
         )
 
-    # Optional processor omissions are a partial analysis even when they
-    # produce no evidence. "failed" is reserved for fatal execution errors,
-    # which are raised and never persisted as a successful analysis report.
-    status = "partial" if clean_warnings else "completed"
+    if clean_warnings and evidence_records:
+        status = "partial"
+    elif clean_warnings:
+        status = "failed"
+    else:
+        status = "completed"
 
     manifest_id = _stable_id(
         "manifest",
@@ -656,6 +658,11 @@ def analyze_media(
             warnings=warnings,
             toolchain=toolchain,
         )
+        # A completed local run with optional processors unavailable is still
+        # a valid partial analysis, even when no modality evidence was produced.
+        # The lower-level bundle builder keeps its stricter "failed" semantics.
+        if warnings and bundle["manifest"]["status"] == "failed":
+            bundle["manifest"]["status"] = "partial"
         report = {
             "report_version": "1.0",
             "pipeline_version": DEFAULT_PIPELINE_VERSION,
