@@ -339,29 +339,53 @@ def analyze_media(
     *,
     tesseract_path: str | Path | None = None,
     pdftotext_path: str | Path | None = None,
+    pdftoppm_path: str | Path | None = None,
     whisper_model: str | Path | None = None,
     whisper_path: str | Path | None = None,
     ffmpeg_path: str | Path | None = None,
     ffprobe_path: str | Path | None = None,
     ocr_languages: str = "eng",
+    enable_ocr: bool = True,
     enable_scenes: bool = True,
     enable_video_extraction: bool = True,
+    scene_threshold: float = 0.35,
     frame_interval_seconds: float = 5.0,
     max_frames: int = 120,
+    max_ocr_frames: int = 24,
+    max_pdf_pages: int = 100,
     max_duration_seconds: float = 3600.0,
+    ffmpeg_timeout_seconds: float = 300.0,
+    asr_timeout_seconds: float = 1800.0,
+    ocr_timeout_seconds: float = 60.0,
     strict: bool = False,
 ) -> dict[str, Any]:
-    """Run installed local processors and persist a validated analysis report.
+    """Run bounded local processors and persist a private, validated report.
 
-    The output directory must be new. Optional processors are skipped with an
-    explicit warning unless strict=True. Inputs never leave the local machine.
+    Selectable PDF text extraction is independent of OCR. Scanned-PDF OCR,
+    image OCR, and video-frame OCR are opt-in via enable_ocr. No media is sent
+    to a remote service and source files are never modified by this pipeline.
     """
     from .extraction import ExtractionError, extract_media
     from .intake import IntakeError, inspect_file
-    from .processors import ASRProcessor, OCRProcessor, PDFTextProcessor, ProcessorError, SceneDetectionProcessor
+    from .processors import (
+        ASRProcessor,
+        OCRProcessor,
+        PDFPageRenderer,
+        PDFTextProcessor,
+        ProcessorError,
+        SceneDetectionProcessor,
+    )
 
+    if not isinstance(enable_ocr, bool) or not isinstance(enable_scenes, bool) or not isinstance(strict, bool):
+        raise AnalysisError("enable_ocr, enable_scenes, and strict must be booleans")
+    if isinstance(max_ocr_frames, bool) or not isinstance(max_ocr_frames, int) or not 1 <= max_ocr_frames <= 1000:
+        raise AnalysisError("max_ocr_frames must be an integer between 1 and 1000")
+    if isinstance(max_pdf_pages, bool) or not isinstance(max_pdf_pages, int) or not 1 <= max_pdf_pages <= 1000:
+        raise AnalysisError("max_pdf_pages must be an integer between 1 and 1000")
+
+    source = Path(path)
     try:
-        asset = inspect_file(path)
+        asset = inspect_file(source)
     except IntakeError as exc:
         raise AnalysisError(str(exc)) from exc
 
@@ -389,8 +413,7 @@ def analyze_media(
         warnings.append(message)
 
     def redact(value: str) -> str:
-        sensitive_paths = [source, destination]
-        for candidate in sensitive_paths:
+        for candidate in (source, destination):
             try:
                 absolute = str(candidate.resolve(strict=False))
                 if absolute:
@@ -412,14 +435,17 @@ def analyze_media(
             processor_results.append({"processor": name, "status": "failed", "warning": message})
             return None
 
-    source = Path(path)
     try:
         media_type = asset["media_type"]
+
         if media_type == "image":
-            if _local_executable_available(tesseract_path, "tesseract"):
+            if enable_ocr and _local_executable_available(tesseract_path, "tesseract"):
                 result = attempt(
                     "tesseract",
-                    lambda: OCRProcessor(tesseract_path=tesseract_path).process(source, languages=ocr_languages),
+                    lambda: OCRProcessor(
+                        tesseract_path=tesseract_path,
+                        timeout_seconds=ocr_timeout_seconds,
+                    ).process(source, languages=ocr_languages),
                 )
                 if result is not None:
                     toolchain["ocr"] = "tesseract"
@@ -428,23 +454,80 @@ def analyze_media(
                             ocr_observations.append({
                                 "path": asset["filename"],
                                 "text": page["text"],
+                                "modality": "image",
+                                "extractor": "tesseract",
                             })
-            else:
+            elif enable_ocr:
                 warning("OCR skipped: Tesseract is not installed or configured")
 
         elif media_type == "document" and asset["metadata"]["detected_format"] == "pdf":
+            selectable_text_found = False
             if _local_executable_available(pdftotext_path, "pdftotext"):
                 result = attempt(
                     "pdftotext",
-                    lambda: PDFTextProcessor(pdftotext_path=pdftotext_path).process(source),
+                    lambda: PDFTextProcessor(
+                        pdftotext_path=pdftotext_path,
+                        timeout_seconds=ocr_timeout_seconds,
+                    ).process(source),
                 )
                 if result is not None:
                     toolchain["pdf_text"] = "pdftotext"
                     for page in result["pages"]:
                         if page["text"]:
-                            ocr_observations.append({"page": page["page"], "text": page["text"]})
+                            selectable_text_found = True
+                            ocr_observations.append({
+                                "page": page["page"],
+                                "text": page["text"],
+                                "modality": "document",
+                                "event_type": "document_text",
+                                "extractor": "pdftotext",
+                            })
             else:
                 warning("PDF text extraction skipped: Poppler pdftotext is not installed or configured")
+
+            if enable_ocr and not selectable_text_found:
+                if not _local_executable_available(pdftoppm_path, "pdftoppm"):
+                    warning("Scanned-PDF OCR skipped: Poppler pdftoppm is not installed or configured")
+                elif not _local_executable_available(tesseract_path, "tesseract"):
+                    warning("Scanned-PDF OCR skipped: Tesseract is not installed or configured")
+                else:
+                    rendered = attempt(
+                        "pdftoppm",
+                        lambda: PDFPageRenderer(
+                            pdftoppm_path=pdftoppm_path,
+                            max_pages=max_pdf_pages,
+                            timeout_seconds=ocr_timeout_seconds,
+                        ).process(source, destination / "pdf-pages"),
+                    )
+                    if rendered is not None:
+                        toolchain["pdf_render"] = "pdftoppm"
+                        for page in rendered["pages"]:
+                            relative_path = "pdf-pages/" + page["path"]
+                            artifacts.append({
+                                "path": relative_path,
+                                "kind": "pdf_page",
+                                "sha256": page["sha256"],
+                                "byte_size": page["byte_size"],
+                            })
+                            frame_path = destination / relative_path
+                            ocr_result = attempt(
+                                "tesseract_pdf_page",
+                                lambda frame_path=frame_path: OCRProcessor(
+                                    tesseract_path=tesseract_path,
+                                    timeout_seconds=ocr_timeout_seconds,
+                                ).process(frame_path, languages=ocr_languages),
+                            )
+                            if ocr_result is not None:
+                                toolchain["ocr"] = "tesseract"
+                                for observation in ocr_result["pages"]:
+                                    if observation["text"]:
+                                        ocr_observations.append({
+                                            "page": page["page"],
+                                            "text": observation["text"],
+                                            "modality": "document",
+                                            "event_type": "ocr_text",
+                                            "extractor": "tesseract",
+                                        })
 
         elif media_type == "audio":
             if whisper_model is None:
@@ -452,7 +535,11 @@ def analyze_media(
             else:
                 result = attempt(
                     "whisper.cpp",
-                    lambda: ASRProcessor(model_path=whisper_model, executable=whisper_path).process(source),
+                    lambda: ASRProcessor(
+                        model_path=whisper_model,
+                        executable=whisper_path,
+                        timeout_seconds=asr_timeout_seconds,
+                    ).process(source),
                 )
                 if result is not None:
                     toolchain["asr"] = "whisper.cpp"
@@ -463,7 +550,12 @@ def analyze_media(
                 if _local_executable_available(ffmpeg_path, "ffmpeg"):
                     result = attempt(
                         "ffmpeg_scene_detection",
-                        lambda: SceneDetectionProcessor(ffmpeg_path=ffmpeg_path).process(source),
+                        lambda: SceneDetectionProcessor(
+                            ffmpeg_path=ffmpeg_path,
+                            threshold=scene_threshold,
+                            max_duration_seconds=max_duration_seconds,
+                            timeout_seconds=ffmpeg_timeout_seconds,
+                        ).process(source),
                     )
                     if result is not None:
                         toolchain["scene"] = "ffmpeg"
@@ -484,35 +576,47 @@ def analyze_media(
                             interval_seconds=frame_interval_seconds,
                             max_frames=max_frames,
                             max_duration_seconds=max_duration_seconds,
+                            timeout_seconds=ffmpeg_timeout_seconds,
                         ),
                     )
                     if extraction_result is not None:
                         toolchain["video_extraction"] = "ffmpeg"
                         for item in extraction_result["files"]:
-                            artifacts.append({"path": "derivatives/" + item["path"], "kind": item["kind"]})
+                            artifacts.append({
+                                "path": "derivatives/" + item["path"],
+                                "kind": item["kind"],
+                                "sha256": item["sha256"],
+                                "byte_size": item["byte_size"],
+                            })
                 else:
                     warning("Temporal extraction skipped: FFmpeg and FFprobe are both required")
 
-            if extraction_result is not None and _local_executable_available(tesseract_path, "tesseract"):
-                for item in extraction_result["files"]:
-                    if item["kind"] != "video_frame":
-                        continue
-                    frame_path = destination / "derivatives" / item["path"]
+            if enable_ocr and extraction_result is not None and _local_executable_available(tesseract_path, "tesseract"):
+                frames = [item for item in extraction_result["files"] if item["kind"] == "video_frame"][:max_ocr_frames]
+                for item in frames:
+                    relative_path = "derivatives/" + item["path"]
+                    frame_path = destination / relative_path
                     result = attempt(
                         "tesseract_frame_ocr",
-                        lambda frame_path=frame_path: OCRProcessor(tesseract_path=tesseract_path).process(
-                            frame_path, languages=ocr_languages
-                        ),
+                        lambda frame_path=frame_path: OCRProcessor(
+                            tesseract_path=tesseract_path,
+                            timeout_seconds=ocr_timeout_seconds,
+                        ).process(frame_path, languages=ocr_languages),
                     )
                     if result is not None:
                         toolchain["ocr"] = "tesseract"
                         for page in result["pages"]:
                             if page["text"]:
                                 ocr_observations.append({
-                                    "path": "derivatives/" + item["path"],
+                                    "path": relative_path,
                                     "timestamp_ms": item.get("timestamp_ms", 0),
                                     "text": page["text"],
+                                    "modality": "video",
+                                    "event_type": "frame_ocr",
+                                    "extractor": "tesseract",
                                 })
+            elif enable_ocr and extraction_result is not None:
+                warning("Video-frame OCR skipped: Tesseract is not installed or configured")
 
             if whisper_model is not None:
                 audio_artifact = next(
@@ -525,13 +629,26 @@ def analyze_media(
                     audio_path = destination / "derivatives" / audio_artifact["path"]
                     result = attempt(
                         "whisper.cpp",
-                        lambda: ASRProcessor(model_path=whisper_model, executable=whisper_path).process(audio_path),
+                        lambda: ASRProcessor(
+                            model_path=whisper_model,
+                            executable=whisper_path,
+                            timeout_seconds=asr_timeout_seconds,
+                        ).process(audio_path),
                     )
                     if result is not None:
                         toolchain["asr"] = "whisper.cpp"
                         transcript_segments.extend(result["segments"])
         else:
             warning(f"No modality processor is registered for media type {media_type}")
+
+        # Detect mutation after processors have read the source. The source is
+        # re-hashed independently so a processor cannot silently alter evidence.
+        try:
+            final_asset = inspect_file(source)
+        except IntakeError as exc:
+            raise AnalysisError("source file changed during processing") from exc
+        if final_asset["sha256"] != asset["sha256"]:
+            raise AnalysisError("source file changed during processing")
 
         bundle = build_analysis_bundle(
             asset,
@@ -541,6 +658,11 @@ def analyze_media(
             warnings=warnings,
             toolchain=toolchain,
         )
+        # A completed local run with optional processors unavailable is still
+        # a valid partial analysis, even when no modality evidence was produced.
+        # The lower-level bundle builder keeps its stricter "failed" semantics.
+        if warnings and bundle["manifest"]["status"] == "failed":
+            bundle["manifest"]["status"] = "partial"
         report = {
             "report_version": "1.0",
             "pipeline_version": DEFAULT_PIPELINE_VERSION,
@@ -551,14 +673,32 @@ def analyze_media(
             "processor_results": processor_results,
             "artifacts": artifacts,
             "claims": [],
+            "output_dir": destination.name,
         }
-        temporary = destination / ".analysis.json.tmp"
+
         final_path = destination / "analysis.json"
+        temporary = destination / ".analysis.json.tmp"
         temporary.write_text(
             json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
             encoding="utf-8",
         )
         temporary.replace(final_path)
+        final_path.chmod(0o600)
+
+        run_manifest = {
+            "manifest_version": "1.0",
+            "asset_id": asset["asset_id"],
+            "asset_sha256": asset["sha256"],
+            "analysis_file": "analysis.json",
+            "artifact_count": len(artifacts),
+            "created_at": report["created_at"],
+        }
+        run_manifest_path = destination / "run_manifest.json"
+        run_manifest_path.write_text(
+            json.dumps(run_manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        run_manifest_path.chmod(0o600)
         return report
     except (AnalysisError, ProcessorError, ExtractionError, ContractError, OSError) as exc:
         shutil.rmtree(destination, ignore_errors=True)
