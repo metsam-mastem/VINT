@@ -9,6 +9,8 @@ Platform-independent, local-first multimodal intelligence workbench.
 - **RI-003 — FFprobe Metadata Inspection**
 - **RI-004 — Local SQLite Asset Catalog**
 - **RI-005 — Bounded Temporal Extraction**
+- **RI-006 — Local Modality Processors and Analysis CLI**
+- **RI-007 — Canonical Evidence and Timeline Construction Foundation**
 - **RI-WEB — Offline Browser Workbench**
 - **GitHub Actions — CI, manual operator, artifact packaging, and Pages publisher**
 
@@ -137,11 +139,11 @@ GitHub Actions tests Python 3.10, 3.12, and 3.13, compiles the package, checks a
 
 ## Current status and limitations
 
-- RI-001 through RI-005: implemented; latest CI verification for the current head is pending.
+- RI-001 through RI-007 foundation: implemented; the current `main` commit `84a256fab0e68ed7ea511117af3efb539c8b789d` passed [CI run #48150827649](https://github.com/metsam-mastem/VINT/actions/runs/48150827649), including Python 3.10/3.12/3.13, native OCR/PDF/FFmpeg/FFprobe fixture integration, and workbench packaging.
 - RI-WEB: static PWA shell and local file-inspection surface implemented; browser runtime/E2E verification NOT RUN.
 - ZIP/archive inspection and safe extraction: not implemented.
-- ASR, OCR, scene detection, multimodal inference, evidence/claim generation, semantic timeline, and search/index: not implemented.
-- Native FFmpeg/FFprobe integration with real media: NOT RUN.
+- Local OCR, selectable/scanned-PDF text extraction, ASR, scene detection, bounded video-frame extraction/OCR, and canonical evidence/timeline generation: implemented as local adapters. Semantic claim generation, semantic reasoning, search/index, and human review UI: not implemented.
+- Native processor integration: PASS on generated synthetic image/PDF/video fixtures in CI; validation against representative user media remains NOT RUN.
 - Android/Windows packaging and Redmi/Lenovo device benchmarks: NOT RUN.
 - GitHub Pages publishing: workflow is present; deployment requires Pages configuration and the workflow on the default branch.
 - GitHub Actions remote operator: workflow is present on this feature branch; manual dispatch requires it to be merged to the default branch.
@@ -194,6 +196,8 @@ A successful run creates:
 
     runs/clip-001/
     ├── analysis.json
+    ├── run_manifest.json
+    ├── pdf-pages/              # only when scanned-PDF rendering is used
     └── derivatives/
         ├── frames/
         └── audio.wav
@@ -219,4 +223,4 @@ These scripts create a Python virtual environment, install the project and devel
 
 The browser PWA still cannot launch native FFmpeg, Tesseract, Poppler, or whisper.cpp programs. Use the browser engine for local intake, hash and metadata inspection; use ri-analyze from a local terminal for modality processing and evidence/timeline generation. GitHub Actions checks and packages code only; it does not receive personal media.
 
-RI-007 here is the canonical evidence/timeline construction foundation, not a finished semantic reasoning product. Scanned-PDF rasterization, search/index, a human review interface, semantic claim generation, and device/runtime qualification remain future work.
+RI-007 here is the canonical evidence/timeline construction foundation, not a finished semantic reasoning product. Search/index, a human review interface, semantic claim generation, and device/runtime qualification remain future work. Scanned-PDF rasterization and OCR fallback are implemented with a configurable page cap.
