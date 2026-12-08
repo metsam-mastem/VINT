@@ -6,7 +6,7 @@ import json
 import sys
 from typing import Any
 
-from .pipeline import PipelineError, run_local_analysis
+from .analysis import AnalysisError, analyze_media
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -57,18 +57,22 @@ def _summary(result: dict[str, Any]) -> dict[str, Any]:
     records = result.get("records", [])
     asset = result.get("asset", {})
     manifest = result.get("manifest", {})
+    counts = {
+        "evidence": sum(item.get("record_type") == "evidence" for item in records),
+        "timeline_events": sum(item.get("record_type") == "timeline_event" for item in records),
+        "claims": sum(item.get("record_type") == "claim" for item in records),
+        "artifacts": len(result.get("artifacts", [])),
+    }
     return {
         "status": manifest.get("status", "failed"),
         "asset_id": asset.get("asset_id"),
         "filename": asset.get("filename"),
-        "counts": {
-            "evidence": sum(item.get("record_type") == "evidence" for item in records),
-            "timeline_events": sum(item.get("record_type") == "timeline_event" for item in records),
-            "claims": sum(item.get("record_type") == "claim" for item in records),
-            "artifacts": len(result.get("artifacts", [])),
-        },
-        "processors": result.get("processor_status", {}),
-        "warnings": result.get("warnings", []),
+        "analysis_file": "analysis.json",
+        "evidence_count": counts["evidence"],
+        "timeline_event_count": counts["timeline_events"],
+        "counts": counts,
+        "processors": result.get("processor_results", []),
+        "warnings": manifest.get("warnings", []),
         "output_dir": result.get("output_dir"),
     }
 
@@ -76,19 +80,19 @@ def _summary(result: dict[str, Any]) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        result = run_local_analysis(
+        result = analyze_media(
             args.input,
             args.output,
+            whisper_model=args.whisper_model,
+            whisper_path=args.whisper_cli,
+            tesseract_path=args.tesseract,
             ffmpeg_path=args.ffmpeg,
             ffprobe_path=args.ffprobe,
-            asr_model_path=args.whisper_model,
-            whisper_executable=args.whisper_cli,
-            tesseract_path=args.tesseract,
             pdftotext_path=args.pdftotext,
             pdftoppm_path=args.pdftoppm,
             ocr_languages=args.ocr_languages,
             enable_ocr=not args.no_ocr,
-            enable_scene_detection=not args.no_scene_detection,
+            enable_scenes=not args.no_scene_detection,
             scene_threshold=args.scene_threshold,
             frame_interval_seconds=args.frame_interval,
             max_frames=args.max_frames,
@@ -98,9 +102,9 @@ def main(argv: list[str] | None = None) -> int:
             ffmpeg_timeout_seconds=args.ffmpeg_timeout,
             asr_timeout_seconds=args.asr_timeout,
             ocr_timeout_seconds=args.ocr_timeout,
-            fail_fast=args.strict,
+            strict=args.strict,
         )
-    except (PipelineError, OSError) as exc:
+    except (AnalysisError, OSError) as exc:
         print(f"ANALYSIS FAILED: {exc}", file=sys.stderr)
         return 2
 
