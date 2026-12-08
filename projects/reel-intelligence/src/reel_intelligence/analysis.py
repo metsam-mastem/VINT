@@ -668,6 +668,7 @@ def analyze_media(
             "processor_results": processor_results,
             "artifacts": artifacts,
             "claims": [],
+            "output_dir": destination.name,
         }
 
         final_path = destination / "analysis.json"
