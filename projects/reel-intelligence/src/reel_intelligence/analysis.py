@@ -278,12 +278,10 @@ def build_analysis_bundle(
             content_hash=(item.get("content_hash") if isinstance(item, dict) else None),
         )
 
-    if clean_warnings and evidence_records:
-        status = "partial"
-    elif clean_warnings:
-        status = "failed"
-    else:
-        status = "completed"
+    # Optional processor omissions are a partial analysis even when they
+    # produce no evidence. "failed" is reserved for fatal execution errors,
+    # which are raised and never persisted as a successful analysis report.
+    status = "partial" if clean_warnings else "completed"
 
     manifest_id = _stable_id(
         "manifest",
